@@ -130,3 +130,90 @@ jobs:
           else
             gh release create "${RELEASE_TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --verify-tag --generate-notes --title "Sidespread ${RELEASE_TAG}"
           fi
+
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Generate Formula/sidespread.rb
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          DARWIN_ARM64_SHA="$(sha256sum "dist/sidespread-${TAG}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')"
+          LINUX_X64_SHA="$(sha256sum "dist/sidespread-${TAG}-x86_64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
+          mkdir -p Formula
+          cat <<EOF > Formula/sidespread.rb
+          # frozen_string_literal: true
+
+          class Sidespread < Formula
+            desc "Enhance audio files by reconstructing high-frequency sideband detail"
+            homepage "https://github.com/backrunner/sidespread"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/backrunner/sidespread/releases/download/${TAG}/sidespread-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${DARWIN_ARM64_SHA}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/backrunner/sidespread/releases/download/${TAG}/sidespread-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${LINUX_X64_SHA}"
+              end
+            end
+
+            def install
+              binary = File.exist?("sidespread") ? "sidespread" : Dir["sidespread-*/sidespread"].first
+              bin.install binary => "sidespread"
+              models_dir = Dir.exist?("models") ? "models" : Dir["sidespread-*/models"].first
+              pkgshare.install models_dir if models_dir
+            end
+
+            test do
+              assert_match "sidespread #{version}", shell_output("#{bin}/sidespread --version")
+            end
+          end
+          EOF
+      - uses: actions/upload-artifact@v7
+        with:
+          name: homebrew-formula
+          path: Formula/sidespread.rb
+      - name: Push Formula/sidespread.rb to personal Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update Formula/sidespread.rb."
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp Formula/sidespread.rb tap-repo/Formula/sidespread.rb
+          cd tap-repo
+          if git diff --quiet -- Formula/sidespread.rb && [ -z "$(git ls-files --others --exclude-standard Formula/sidespread.rb)" ]; then
+            echo "Homebrew formula in ${TAP_REPO} is already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Formula/sidespread.rb
+          git commit -m "chore(sidespread): update formula to v${VERSION}"
+          git push origin HEAD
